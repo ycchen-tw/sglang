@@ -291,10 +291,29 @@ class TopK(MultiPlatformOp):
 
         if output_format == TopKOutputFormat.TRITON_KERNEL:
             # renormalize=True is equivalent to sm_first=False
+            # Pass a pre-allocated buffer for expert indices so that
+            # routing()'s internal topk writes into it. This avoids a
+            # redundant topk recomputation for capture/recording.
+            expt_indx = torch.empty(
+                (router_logits.shape[0], self.topk_config.top_k),
+                dtype=torch.int16,
+                device=router_logits.device,
+            )
             routing_data, gather_idx, scatter_idx = routing(
                 router_logits,
                 self.topk_config.top_k,
                 sm_first=not self.topk_config.renormalize,
+                expt_indx=expt_indx,
+            )
+            # The triton_kernels routing() path bypasses select_experts(),
+            # so we call capture/recording here using the expert indices
+            # that were written into our buffer by routing()'s internal topk.
+            topk_ids = expt_indx.to(torch.int32)
+            get_global_expert_distribution_recorder().on_select_experts(
+                topk_ids=topk_ids
+            )
+            get_global_experts_capturer().capture(
+                layer_id=self.layer_id, topk_ids=topk_ids
             )
             return TritonKernelTopKOutput(routing_data, gather_idx, scatter_idx)
         elif output_format == TopKOutputFormat.BYPASSED:
