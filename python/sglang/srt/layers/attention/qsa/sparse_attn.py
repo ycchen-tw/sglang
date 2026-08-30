@@ -377,6 +377,7 @@ def _compact_kv(
     cu_k,
     out_k,
     out_v,
+    row_valid_counts,
     topk: tl.constexpr,
     heads: tl.constexpr,
     dim: tl.constexpr,
@@ -384,26 +385,50 @@ def _compact_kv(
     idx_stride: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    PACKED_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ZERO_PAGE_TAIL: tl.constexpr,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
-    req = tl.load(req_indices + batch)
-    pack_start = tl.load(cu_k + batch)
-    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    # The packed scratch exceeds 2^31 elements once the graph capture capacity,
+    # the page-aligned row stride, the head count and the head dim are combined,
+    # so the destination offsets are computed in 64-bit.
+    req = tl.load(req_indices + batch).to(tl.int64)
+    pack_start = tl.load(cu_k + batch).to(tl.int64)
+    if ZERO_PAGE_TAIL:
+        valid_count = tl.load(row_valid_counts + batch)
+    else:
+        valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (cols < valid_count) & (positions >= 0) & (positions < length)
     slots = tl.load(
         req_to_token + req * req_stride + tl.where(valid, positions, 0),
         mask=valid,
         other=0,
-    )
+    ).to(tl.int64)
     src = slots[:, None] * heads * dim + head * dim + dims[None, :]
     dst = (pack_start + cols)[:, None] * heads * dim + head * dim + dims[None, :]
-    mask = valid[:, None] & (dims[None, :] < dim)
-    tl.store(out_k + dst, tl.load(k + src, mask=mask, other=0.0), mask=mask)
-    tl.store(out_v + dst, tl.load(v + src, mask=mask, other=0.0), mask=mask)
+    load_mask = valid[:, None] & (dims[None, :] < dim)
+    k_values = tl.load(k + src, mask=load_mask, other=0.0)
+    v_values = tl.load(v + src, mask=load_mask, other=0.0)
+    if ZERO_PAGE_TAIL:
+        # A paged consumer reads whole pages, so every slot up to the end of the
+        # row's final page has to be written even though it carries no selected
+        # token. Leaving it uninitialized lets stale bytes reach the attention
+        # kernel, and its padding mask is multiplicative, so a NaN there survives.
+        page_end = tl.minimum(
+            ((valid_count + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE,
+            PACKED_STRIDE,
+        )
+        store_tokens = cols < page_end
+    else:
+        store_tokens = valid
+    store_mask = store_tokens[:, None] & (dims[None, :] < dim)
+    tl.store(out_k + dst, k_values, mask=store_mask)
+    tl.store(out_v + dst, v_values, mask=store_mask)
 
 
 def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
@@ -422,11 +447,64 @@ def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
 
 
 def qwen_sparse_kv_extraction_compact_triton(
-    k, v, req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v, batch, topk
+    k,
+    v,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    batch,
+    topk,
+    *,
+    row_valid_counts: Optional[torch.Tensor] = None,
+    packed_stride: Optional[int] = None,
+    page_size: Optional[int] = None,
 ):
+    """Gather the selected K/V of each row into a packed scratch buffer.
+
+    The varlen consumer packs rows back to back and reads exactly ``valid_count``
+    tokens, so only those tokens are written. A paged consumer instead packs each
+    row at a fixed page-aligned ``packed_stride`` and reads whole pages, which
+    leaves the slots between ``valid_count`` and the end of the row's final page
+    readable but unwritten. Passing ``row_valid_counts``, ``packed_stride`` and
+    ``page_size`` together zero-fills exactly that range.
+    """
+    tail_args = (
+        row_valid_counts is not None,
+        packed_stride is not None,
+        page_size is not None,
+    )
+    if any(tail_args) and not all(tail_args):
+        raise ValueError(
+            "row_valid_counts, packed_stride and page_size must be provided together"
+        )
+    zero_page_tail = all(tail_args)
+    if zero_page_tail:
+        if row_valid_counts.dtype != torch.int32 or row_valid_counts.device != k.device:
+            raise ValueError("row_valid_counts must be int32 on the K/V device")
+        if row_valid_counts.ndim != 1 or row_valid_counts.numel() < batch:
+            raise ValueError("row_valid_counts must contain at least one value per row")
+        if packed_stride < topk or page_size <= 0 or packed_stride % page_size:
+            raise ValueError(
+                "packed_stride must cover topk and be divisible by positive page_size"
+            )
+        if out_k.shape[0] < batch * packed_stride:
+            raise ValueError(
+                "fixed-stride K/V scratch is smaller than batch * packed_stride"
+            )
+        copy_width = packed_stride
+    else:
+        # Unused behind ZERO_PAGE_TAIL=False; Triton pointer arguments cannot be None.
+        row_valid_counts = cu_k
+        packed_stride = 0
+        page_size = 1
+        copy_width = topk
     _, heads, dim = k.shape
     block_topk = 16
-    _compact_kv[(batch, heads, triton.cdiv(topk, block_topk))](
+    _compact_kv[(batch, heads, triton.cdiv(copy_width, block_topk))](
         k,
         v,
         req_to_token,
@@ -436,6 +514,7 @@ def qwen_sparse_kv_extraction_compact_triton(
         cu_k,
         out_k,
         out_v,
+        row_valid_counts,
         topk,
         heads,
         dim,
@@ -443,6 +522,9 @@ def qwen_sparse_kv_extraction_compact_triton(
         indices.stride(0),
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
+        PACKED_STRIDE=packed_stride,
+        PAGE_SIZE=page_size,
+        ZERO_PAGE_TAIL=zero_page_tail,
         num_warps=8,
     )
 

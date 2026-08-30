@@ -1577,6 +1577,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             packed_v,
             batch,
             topk,
+            row_valid_counts=valid_counts,
+            packed_stride=stride,
+            page_size=page,
         )
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2]
